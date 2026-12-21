@@ -1,3 +1,9 @@
+# 0.2.4
+
+- Add the Fedora Linux 44/45 installer for regular mutable editions, with official, architecture-matched DNF5 candidates and native transaction confirmation.
+- Add the official Fedora GUI dependency path for the audited public profiles; retain the Arch installer and private-recipe protection.
+- Refuse package operations on Atomic / rpm-ostree / bootc; keep the explicit per-user `--no-deps` installation path.
+
 # 0.2.3
 
 - Add an unprivileged Arch Linux installer with explicit official-repository dependency handling and optional example packages.

@@ -117,7 +117,7 @@ exec "$@"
         if shutil.which("desktop-file-validate"):
             subprocess.run(["desktop-file-validate",str(self.menu)],check=True,timeout=5)
         version=subprocess.check_output([str(self.app/"niri-profile-switcher"),"--version"],env=self.env,text=True)
-        self.assertEqual(version.strip(),"Niri Profile Switcher 0.2.3")
+        self.assertEqual(version.strip(),"Niri Profile Switcher 0.2.4")
     def test_real_arch_satisfied_launch_and_uninstall(self):
         rc,out=self.run_script("install-arch.sh",real=True)
         # Works on the actual Arch test machine only if base packages already exist.

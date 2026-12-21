@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Niri Profile Switcher contributors
 """Actual GTK dependency prompt; a stub binary, never the real package manager."""
 from pathlib import Path
-import importlib.machinery, importlib.util, json, os, subprocess
+import importlib.machinery, importlib.util, json, os, subprocess, sys
 import gi
 gi.require_version("Gtk","3.0")
 from gi.repository import Gtk,GLib
@@ -16,6 +16,8 @@ origin=HERE/"examples/North"
 p=store.add("Orbit",origin,[x.name for x in origin.iterdir()])
 assert lib.recipe_for(store.get(p["id"])[0]/"files")=="portable"
 orig=lib.install_official
+fedora="--fedora" in sys.argv
+expected=["mako","waybar"] if fedora else ["extra/noctalia","extra/waybar"]
 installed=[False]
 scenario=[0]
 counter=Path.home()/"fake-package-log.jsonl"
@@ -27,11 +29,12 @@ def fake_runner(cmd):
     result=subprocess.run([str(stub),str(rc),*cmd],check=False,timeout=3).returncode
     if result==0: installed[0]=True
     return result
-def fake_install(pkgs,confirmed):
-    return orig(pkgs,confirmed,runner=fake_runner,arch=True,which=lambda p:p in ["/usr/bin/pkexec","/usr/bin/foot"])
+def fake_install(pkgs,confirmed,**kwargs):
+    return orig(pkgs,confirmed,runner=fake_runner,arch=not fedora,**kwargs,which=lambda p:p in ["/usr/bin/pkexec","/usr/bin/foot"],candidate=lambda pkg,arch:pkg in expected,machine="x86_64")
 lib.install_official=fake_install
 lib.arch_local=lambda:True
-lib.dependency_plan=lambda kind:[] if installed[0] else [("Noctalia V5","extra/noctalia"),("Waybar","extra/waybar")]
+lib.distro_install=lambda kind:("fedora","Fedora 官方仓库") if fedora else ("arch","Arch 官方仓库")
+lib.dependency_plan=lambda kind:[] if installed[0] else ([("Mako","extra/mako"),("Waybar","extra/waybar")] if fedora else [("Noctalia V5","extra/noctalia"),("Waybar","extra/waybar")])
 switched=[]
 class FakeSession:
     def __init__(self,s): pass
@@ -62,7 +65,9 @@ def drive():
             assert switched==[p["id"]]
             lines=[json.loads(l) for l in counter.read_text().splitlines()]
             assert len(lines)==2
-            assert all(x==["/usr/bin/foot","--app-id=niri-switcher-dependencies","-e","/usr/bin/pkexec","/usr/bin/pacman","-S","--needed","--","extra/noctalia","extra/waybar"] for x in lines),lines
+            prefix=["/usr/bin/foot","--app-id=niri-switcher-dependencies","-e","/usr/bin/pkexec"]
+            command=(["/usr/bin/dnf5",*lib.FEDORA_OPTIONS,*lib.FEDORA_TRANS,"install","--"] if fedora else ["/usr/bin/pacman","-S","--needed","--"])+expected
+            assert all(x==prefix+command for x in lines),lines
             assert store.active()["profile"] is None
             print("Actual GTK dependency prompt: cancel never invokes stub; failed stub never switches; success rechecks dependencies before switch; exact official command only.",flush=True)
             win.close(); return False
@@ -73,7 +78,8 @@ def drive():
             d=dialogs[0]
             assert "官方依赖" in d.get_property("text")
             label=d.get_property("secondary-text")
-            assert "extra/noctalia" in label and "extra/waybar" in label
+            assert all(pkg in label for pkg in expected)
+            assert ("Fedora 官方" in label) if fedora else ("Arch 官方" in label)
             progress[1]=True
             d.response(Gtk.ResponseType.CANCEL if scenario[0]==0 else Gtk.ResponseType.OK)
         elif progress[1] and scenario[0]==0 and not dialogs:

@@ -6,12 +6,12 @@ A standalone GTK application for whole Niri desktop profiles. Import a local con
 
 ## Arch Linux 一条命令安装 / One-command install
 
-从 [v0.2.3 Releases](../../releases/tag/v0.2.3) 下载 `niri-profile-switcher-0.2.3.tar.gz` 和同一发布中的 `SHA256SUMS`。进入下载目录，先校验再解压：
+从 [v0.2.4 Releases](../../releases/tag/v0.2.4) 下载 `niri-profile-switcher-0.2.4.tar.gz` 和同一发布中的 `SHA256SUMS`。进入下载目录，先校验再解压：
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf niri-profile-switcher-0.2.3.tar.gz
-cd niri-profile-switcher-0.2.3
+tar -xzf niri-profile-switcher-0.2.4.tar.gz
+cd niri-profile-switcher-0.2.4
 ./install-arch.sh
 ```
 
@@ -26,6 +26,38 @@ cd niri-profile-switcher-0.2.3
 ```
 
 对于已有依赖的其他 Linux 发行版，可用 `./install-user.sh` 或直接运行 `./niri-profile-switcher`。确认已安装的版本：`${XDG_DATA_HOME:-$HOME/.local/share}/niri-profile-switcher-app/niri-profile-switcher --version`。
+
+## Fedora 44 / 45 安装 / Install on Fedora
+
+下载并校验 [v0.2.4 Release](../../releases/tag/v0.2.4) 中的归档与 `SHA256SUMS`：
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf niri-profile-switcher-0.2.4.tar.gz
+cd niri-profile-switcher-0.2.4
+./install-fedora.sh
+```
+
+支持官方 Fedora Linux 44、45 的常规可写系统（如 Workstation 和 Fedora Sway Spin）；RPM 候选按 x86_64 / aarch64 查验。Sway 或其他环境可以安装和使用配置库，**即时重载仍必须在 Niri 会话内**。以普通桌面用户运行，不要对整个安装脚本使用 `sudo`。
+
+安装器仅在需要时走 DNF5，只启用系统的官方 `fedora` 和 `updates` 仓库，核对本机架构或 `noarch` 候选且要求 RPM 签名检查，然后通过权限提示和 DNF 原生事务确认。不会使用 COPR、第三方仓库、测试仓库、预先执行整机升级或跳过确认。DNF 可能按正常事务解析或更新所需依赖，完整操作以 DNF 确认提示为准；取消或报错不会覆盖用户应用。
+
+| 用途 | Fedora 官方 RPM |
+|---|---|
+| 应用核心 | `niri python3 python3-gobject gtk3` |
+| North／Signal 可选示例 | `waybar mako swaybg fuzzel foot fish fastfetch` |
+
+```sh
+./install-fedora.sh --dry-run       # 只查本机装了什么；不读网络、不提权和不写入
+./install-fedora.sh --with-samples  # 顺便补齐示例依赖，不导入／应用示例
+./install-fedora.sh --no-deps       # 仅装用户应用，不调用 DNF
+```
+
+软件内的公开 North／Signal 配置也可在缺依赖时列出官方 RPM，再通过原生包管理补齐；只有确认已装才能继续即时切换。私有配置中的 Noctalia、专用 Dock 或二进制不由 Fedora 自动安装。没有可安全等待安装结果的终端时，改用 `./install-fedora.sh --with-samples`。
+
+**Fedora Atomic、Silverblue、Kinoite、Sway Atomic、rpm-ostree 或 bootc** 不开放这一包安装模式。按对应 Fedora 变体的文档处理依赖（例如管理员审查后使用系统分层机制并重启），之后可使用 `--no-deps` 安装用户目录程序。脚本不会自行运行 `rpm-ostree`。旧私有版本升级仍受下方保护；确定迁移后可用 Fedora 安装器的 `--allow-public-upgrade`。
+
+Fedora 官方资料：[Niri](https://packages.fedoraproject.org/pkgs/niri/niri/)、[PyGObject](https://packages.fedoraproject.org/pkgs/pygobject3/python3-gobject/)、[GTK 3](https://packages.fedoraproject.org/pkgs/gtk3/gtk3/)、[DNF5 repoquery](https://dnf5.readthedocs.io/en/stable/commands/repoquery.8.html)。
 
 ### 升级旧私有版本
 

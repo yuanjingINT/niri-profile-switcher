@@ -5,6 +5,8 @@ import contextlib
 import hashlib
 import json
 import os
+import platform
+import tempfile
 from pathlib import Path
 from dataclasses import dataclass
 import queue
@@ -45,6 +47,13 @@ REQUIRED = {
   "fastfetch":("extra/fastfetch","exec","fastfetch"),
  },
 }
+# Fedora automatic dependencies are limited to the audited public sample stack.
+# Private native binaries and local profiles are not provisioned on Fedora.
+FEDORA_SAMPLE_PACKAGES={entry[0].split("/",1)[1] for entry in REQUIRED["portable"].values()}
+FEDORA_OPTIONS=["--repo=fedora","--repo=updates","--setopt=fedora.gpgcheck=1","--setopt=updates.gpgcheck=1"]
+FEDORA_TRANS=["--setopt=install_weak_deps=False","--setopt=assumeyes=False","--setopt=assumeno=False"]
+FEDORA_ATOMIC={"silverblue","kinoite","sericea","onyx","sway-atomic","budgie-atomic",
+               "cosmic-atomic","atomic","coreos","iot"}
 LAYERS={"portable":{"top","dock","wallpaper"}, "orbit":{"waybar","rise-dock","wallpaper"},
         "nyxuri":{"noctalia-bar-bar","noctalia-dock","noctalia-wallpaper"}}
 PANEL_NAMES=set().union(*LAYERS.values())
@@ -122,11 +131,44 @@ def recipe_for(root):
 def digest_file(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
-def arch_local():
+def operating_system(path=Path("/etc/os-release")):
     try:
-        return any(line.strip() in {"ID=arch",'ID="arch"'} for line in Path("/etc/os-release").read_text().splitlines())
-    except OSError:
-        return False
+        wanted={"ID","VERSION_ID","VARIANT_ID"}
+        fields={}
+        for line in path.read_text().splitlines():
+            key, sep, value=line.partition("=")
+            if sep and key in wanted:
+                if key in fields:
+                    return {}
+                fields[key]=value.strip().strip("\"'")
+        return fields
+    except (OSError,UnicodeError):
+        return {}
+
+def arch_local():
+    return operating_system().get("ID")=="arch"
+
+def distro_install(kind, os_info=None, ostree=None, arch=None):
+    info=operating_system() if os_info is None else os_info
+    if info.get("ID")=="arch":
+        return "arch","Arch 官方仓库"
+    if info.get("ID")!="fedora":
+        raise LiveError("此系统没有受支持的自动依赖安装。请使用发行版的官方包管理器；桌面未切换。")
+    var=info.get("VARIANT_ID","")
+    ostree=Path("/run/ostree-booted").exists() if ostree is None else ostree
+    if ostree or var in FEDORA_ATOMIC or "bootc" in var:
+        raise LiveError("Fedora Atomic 不使用 DNF 修改宿主。请先按该变体文档处理依赖；桌面未切换。")
+    arch=platform.machine() if arch is None else arch
+    if info.get("VERSION_ID") not in ("44","45") or arch not in ("x86_64","aarch64"):
+        raise LiveError("Fedora 自动依赖仅支持 Fedora 44/45 x86_64 与 aarch64；请用发行版手动处理。")
+    if kind!="portable":
+        raise LiveError("Fedora 只为已验证的公开示例自动补 RPM。私有方案的依赖请手动安装；桌面未切换。")
+    return "fedora","Fedora 官方 fedora/updates"
+
+def display_dependencies(deps,backend):
+    if backend=="fedora":
+        return [(label,pkg.split("/",1)[-1]) for label,pkg in deps]
+    return deps
 
 def dependency_plan(kind, has=None):
     if kind not in REQUIRED:
@@ -148,33 +190,97 @@ def dependency_plan(kind, has=None):
     has=has or installed
     return [(label,pkg) for label,(pkg,k,name) in REQUIRED[kind].items() if not has(k,name)]
 
-def install_official(packages, confirmed=False, runner=None, arch=None, which=None):
+def _fedora_repo_has(pkg,arch):
+    proc=subprocess.run(["/usr/bin/dnf5","-q",*FEDORA_OPTIONS,"repoquery","--available",
+                         f"--arch={arch},noarch","--queryformat","%{name}.%{arch}\\n","--",pkg],
+                        capture_output=True,text=True,timeout=120)
+    return proc.returncode==0 and bool({f"{pkg}.{arch}",f"{pkg}.noarch"} & set(proc.stdout.splitlines()))
+
+def _ptyxis_run(command):
+    # Ptyxis can separate from the caller. Require an actual completion receipt:
+    # window exit / a successful launcher is not package transaction success.
+    with tempfile.TemporaryDirectory(prefix="niriswitch-dnf-") as temp:
+        data=Path(temp)/"result"
+        wrapper='result="$1"; shift; "$@"; status=$?; (umask 077; printf "%s\\n" "$status" > "$result"); exit "$status"'
+        proc=subprocess.Popen(["/usr/bin/ptyxis","--standalone","--","/usr/bin/sh","-c",wrapper,
+                               "niri-switcher-dnf",str(data),*command])
+        deadline=time.monotonic()+900
+        detached_deadline=None
+        while time.monotonic()<deadline:
+            if data.is_file():
+                try:
+                    return int(data.read_text().strip())
+                except (OSError,ValueError):
+                    pass
+            code=proc.poll()
+            if code not in (0,None):
+                return code
+            if code==0 and detached_deadline is None:
+                detached_deadline=time.monotonic()+2
+            if detached_deadline is not None and time.monotonic()>detached_deadline:
+                return 1
+            time.sleep(.18)
+        raise LiveError("未确认终端安装结果；桌面保持原样。")
+
+def install_official(packages, confirmed=False, runner=None, arch=None, which=None,
+                     backend=None, kind=None, candidate=None, machine=None):
     packages=sorted(set(packages))
     if not packages: return
     if not confirmed:
         raise LiveError("未授权安装依赖，桌面保持原样。")
-    if not (arch if arch is not None else arch_local()):
-        raise LiveError("自动依赖安装仅支持已识别的 Arch Linux；请从你的发行版官方仓库安装。")
-    allowed={v[0] for spec in REQUIRED.values() for v in spec.values()}
-    if not set(packages).issubset(allowed):
-        raise LiveError("不允许配置档安装未登记的包。")
+    if backend is None:
+        if arch is False:
+            raise LiveError("Arch 官方后端不可用；未切换桌面。")
+        if arch is True or arch_local():
+            backend="arch"
+        else:
+            backend=distro_install(kind)[0]
+    if backend not in ("arch","fedora"):
+        raise LiveError("未知的官方软件源后端；未切换桌面。")
     if runner is None:
-        for pkg in packages:
-            check=subprocess.run(["/usr/bin/pacman","-Si",pkg],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
-            if check.returncode:
-                raise LiveError(f"本机官方仓库索引中没有 {pkg}，未切换桌面。")
-        which=shutil.which
-        runner=lambda cmd: subprocess.run(cmd,check=False,timeout=900).returncode
-    which=which or shutil.which
+        active,_=distro_install(kind)
+        if active!=backend:
+            raise LiveError("系统类型变化；不安装任何依赖。")
+    if backend=="fedora":
+        architecture=machine or platform.machine()
+        if architecture not in ("x86_64","aarch64") or kind!="portable":
+            raise LiveError("这套 Fedora 配置不支持自动补依赖。")
+        if not set(packages).issubset(FEDORA_SAMPLE_PACKAGES):
+            raise LiveError("只接受已核对的 Fedora 官方示例 RPM。")
+        verify=candidate or (_fedora_repo_has if runner is None else None)
+        if verify is not None:
+            for pkg in packages:
+                if not verify(pkg,architecture):
+                    raise LiveError(f"Fedora 官方仓库没有匹配的 {pkg} ；未切换桌面。")
+        native=["/usr/bin/dnf5",*FEDORA_OPTIONS,*FEDORA_TRANS,"install","--",*packages]
+    else:
+        allowed={m[0] for spec in REQUIRED.values() for m in spec.values()}
+        if not set(packages).issubset(allowed):
+            raise LiveError("不允许配置档安装未登记的包。")
+        if runner is None:
+            for pkg in packages:
+                check=subprocess.run(["/usr/bin/pacman","-Si",pkg],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
+                if check.returncode:
+                    raise LiveError(f"本机官方仓库索引中没有 {pkg}，未切换桌面。")
+        native=["/usr/bin/pacman","-S","--needed","--",*packages]
+    executable=which or shutil.which
     choices=[("/usr/bin/foot",["--app-id=niri-switcher-dependencies","-e"]),
              ("/usr/bin/kitty",["--class","niri-switcher-dependencies"]),
+             ("/usr/bin/gnome-terminal",["--wait","--"]),
              ("/usr/bin/konsole",["--nofork","-e"]),
              ("/usr/bin/xterm",["-e"])]
-    term=next(((n,args) for n,args in choices if which(n)),None)
-    if not term or not which("/usr/bin/pkexec"):
-        raise LiveError("没有可用的终端或系统授权程序。请手动装依赖；未切换桌面。")
-    cmd=[term[0],*term[1],"/usr/bin/pkexec","/usr/bin/pacman","-S","--needed","--",*packages]
-    if runner(cmd):
+    auth=next((helper for helper in ("/usr/bin/pkexec","/usr/bin/sudo") if executable(helper)),None)
+    term=next(((n,args) for n,args in choices if executable(n)),None)
+    if not auth:
+        raise LiveError("没有系统授权程序。请手动装依赖；未切换桌面。")
+    if term:
+        action=runner or (lambda cmd: subprocess.run(cmd,check=False,timeout=900).returncode)
+        rc=action([term[0],*term[1],auth,*native])
+    elif runner is None and backend=="fedora" and executable("/usr/bin/ptyxis"):
+        rc=_ptyxis_run([auth,*native])
+    else:
+        raise LiveError("没有可安全等待结果的终端。请用发行版安装器手动补依赖；未切换桌面。")
+    if rc:
         raise LiveError("系统安装未完成或被取消；桌面保持原样。")
 
 class Events:

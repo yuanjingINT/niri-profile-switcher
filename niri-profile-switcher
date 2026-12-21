@@ -553,13 +553,13 @@ def gui(store):
                 if not kind:
                     raise live.LiveError("这套配置尚未适配实时切换。")
                 missing=live.dependency_plan(kind)
+                backend=None
                 if missing:
-                    if not live.arch_local():
-                        raise live.LiveError("当前系统不支持自动安装，请安装这些官方依赖后重试："
-                                             +"、".join(x[1] for x in missing))
+                    backend,origin=live.distro_install(kind)
+                    missing=live.display_dependencies(missing,backend)
                     d=Gtk.MessageDialog(transient_for=self,modal=True,buttons=Gtk.ButtonsType.NONE,
                                         text="先安装缺少的官方依赖？")
-                    d.format_secondary_text("只使用 Arch 官方仓库。系统终端会另外询问权限和确认；取消不会切换。\n"
+                    d.format_secondary_text(f"只使用 {origin}。系统终端会另外询问权限和确认；取消不会切换。\n"
                                            +"\n".join(n+"  ·  "+p for n,p in missing))
                     d.add_buttons("取消",Gtk.ResponseType.CANCEL,"安装所列依赖",Gtk.ResponseType.OK)
                     result=d.run(); d.destroy()
@@ -573,7 +573,7 @@ def gui(store):
             self.banner.set_text("正在核对依赖并切换桌面组件…")
             def work():
                 try:
-                    if missing: live.install_official([p for _,p in missing],confirmed=True)
+                    if missing: live.install_official([p for _,p in missing],confirmed=True,backend=backend,kind=kind)
                     live.Session(store).switch(pid)
                     GLib.idle_add(done,None)
                 except Exception as e:
@@ -597,7 +597,10 @@ def gui(store):
             kind=live.recipe_for(store.get(row.pid)[0]/"files")
             if kind:
                 report+=["","此套配置已通过即时切换适配。左侧「立即切换」会先检查官方依赖。"]
-                missing=[f"{name} ({pkg})" for name,pkg in live.dependency_plan(kind)]
+                dependencies=live.dependency_plan(kind)
+                if live.operating_system().get("ID")=="fedora":
+                    dependencies=live.display_dependencies(dependencies,"fedora")
+                missing=[f"{name} ({pkg})" for name,pkg in dependencies]
             else:
                 report+=["","此套配置没有经过即时切换适配，应用后须重新登录。"]
                 dep=[("noctalia" if n=="noctalia" and shutil.which("noctalia") else EXECUTABLES.get(n,n))
@@ -649,7 +652,7 @@ def main(argv=None):
     try:
         version=Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
     except OSError:
-        version="0.2.3"
+        version="0.2.4"
     parser.add_argument("--version",action="version",version="Niri Profile Switcher "+version)
     sub=parser.add_subparsers(dest="action")
     p=sub.add_parser("import"); p.add_argument("name"); p.add_argument("directory",type=Path); p.add_argument("components",nargs="+")
