@@ -646,6 +646,11 @@ def gui(store):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
+    try:
+        version=Path(__file__).with_name("VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        version="0.2.3"
+    parser.add_argument("--version",action="version",version="Niri Profile Switcher "+version)
     sub=parser.add_subparsers(dest="action")
     p=sub.add_parser("import"); p.add_argument("name"); p.add_argument("directory",type=Path); p.add_argument("components",nargs="+")
     p=sub.add_parser("preview"); p.add_argument("id")

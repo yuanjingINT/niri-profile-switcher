@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 python3 -B test_multimonitor.py
 python3 -B test_local_recipes.py
+python3 -B tools/test-install-arch.py
 python3 -B tools/generate_example_wallpapers.py --check
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM

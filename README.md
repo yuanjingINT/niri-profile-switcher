@@ -4,9 +4,36 @@
 
 A standalone GTK application for whole Niri desktop profiles. Import a local configuration, preview exactly which component folders will change, apply without logging out when a validated live recipe is available, or apply with a safe fallback. No distribution or installer dependency.
 
-## 启动 / Run
+## Arch Linux 一条命令安装 / One-command install
 
-需要 Linux、Niri、Python 3.10+、PyGObject 和 GTK 3。在 Arch 上基础包为 `niri python python-gobject gtk3`。直接运行 `./niri-profile-switcher`，或用 `./install-user.sh` 安装到**当前用户**应用菜单。不需要管理员权限，不会自动应用桌面，不删除配置库。
+从 [v0.2.3 Releases](../../releases/tag/v0.2.3) 下载 `niri-profile-switcher-0.2.3.tar.gz` 和同一发布中的 `SHA256SUMS`。进入下载目录，先校验再解压：
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf niri-profile-switcher-0.2.3.tar.gz
+cd niri-profile-switcher-0.2.3
+./install-arch.sh
+```
+
+以**日常登录的桌面用户**运行，不要给脚本前面加 `sudo`。只在核心依赖确实缺失时，经 `sudo`（或 `pkexec`）执行 Arch 官方仓库的 `pacman -S --needed`。系统仍会显示原生确认；请在交互式终端执行。脚本使用**现有**仓库索引，不会刷新索引、整机升级、使用 AUR 或运行第三方脚本。若官方索引缺失或过时，请先按 Arch 的标准流程维护系统，再运行安装器。安装程序只登记当前用户的应用及菜单，不会应用任何桌面方案、修改 `~/.config` 或启动应用。
+
+核心包是 `core/python`、`extra/niri`、`extra/python-gobject` 和 `extra/gtk3`。它们与 North／Signal 示例使用的 Waybar、swaybg、Mako、Fuzzel、Foot、Fish 和 Fastfetch 分开：
+
+```sh
+./install-arch.sh --dry-run        # 只查看计划，不写入、不提权
+./install-arch.sh --with-samples   # 也检查并补齐示例的官方依赖，但不导入或应用样例
+./install-arch.sh --no-deps        # 只安装用户应用，不运行 Pacman
+```
+
+对于已有依赖的其他 Linux 发行版，可用 `./install-user.sh` 或直接运行 `./niri-profile-switcher`。确认已安装的版本：`${XDG_DATA_HOME:-$HOME/.local/share}/niri-profile-switcher-app/niri-profile-switcher --version`。
+
+### 升级旧私有版本
+
+公开版不内置个人桌面或之前私有即时切换的配方。若发现旧私有程序的 `live-recipes.json`，安装器会在任何系统包操作前停止，旧程序和原配置不变。可以继续保留私有版本；若明确要升级，请先阅读 [本地配方说明](docs/local-recipes.md)，自行迁移确认过的配方，再运行 `./install-arch.sh --allow-public-upgrade`。此选项不删除原来的配方或库；**没有完成私有配方迁移时，原个人方案仍能以重登方式使用，不承诺立即切换。** 不要把配方或个人配置上传到公开仓库。
+
+### 卸载
+
+运行 `./install-user.sh --uninstall`，只删除该用户的应用文件和应用菜单入口，保留配置库、私有配方、桌面备份、正在使用的桌面配置和系统软件包。应用不会强行退出；如果它正在打开，请先手动关闭。
 
 ## 桌面方案 / Profiles
 
