@@ -1,0 +1,6 @@
+version = 1
+[[annotations]]
+path = ["README.md", "docs/**", "examples/**", "sample-live-recipes.json", ".gitignore", "VERSION", "REUSE.toml", "CHANGELOG.md"]
+precedence = "aggregate"
+SPDX-License-Identifier = "GPL-2.0-only"
+SPDX-FileCopyrightText = "Niri Profile Switcher contributors"

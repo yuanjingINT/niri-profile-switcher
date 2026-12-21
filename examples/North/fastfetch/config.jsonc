@@ -1,0 +1,12 @@
+{
+  "logo": {
+    "type": "none"
+  },
+  "modules": [
+    "title",
+    "os",
+    "wm",
+    "terminal",
+    "memory"
+  ]
+}

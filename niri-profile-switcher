@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-FileCopyrightText: Niri Profile Switcher contributors
+"""Standalone, per-user Niri desktop profile manager."""
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+import threading
+import live_switch as live
+
+APP = "dev.niriswitch.Profiles"
+LABELS = {
+    "niri": "Niri 主配置、快捷键和 includes", "waybar": "Waybar 顶栏",
+    "ironbar": "Ironbar 顶栏", "noctalia": "Noctalia 桌面外壳",
+    "nwg-dock": "nwg-dock 程序坞", "nwg-dock-hyprland": "nwg-dock-hyprland 程序坞",
+    "fuzzel": "Fuzzel 启动器", "wofi": "Wofi 启动器", "rofi": "Rofi 启动器",
+    "mako": "Mako 通知", "swaync": "SwayNC 通知", "dunst": "Dunst 通知",
+    "wallpapers": "壁纸素材", "swaybg": "swaybg 壁纸配置", "swww": "swww 壁纸配置",
+    "wpaperd": "wpaperd 壁纸配置", "swaylock": "锁屏", "swayidle": "空闲动作",
+    "foot": "Foot 终端", "kitty": "Kitty 终端", "alacritty": "Alacritty 终端",
+    "wezterm": "WezTerm 终端", "fish": "Fish 配置", "fastfetch": "Fastfetch 信息卡",
+    "starship.toml": "Starship 提示符", "environment.d": "会话环境",
+}
+EXECUTABLES = {"noctalia":"qs", "nwg-dock":"nwg-dock", "nwg-dock-hyprland":"nwg-dock-hyprland",
+               "swww":"swww", "swaybg":"swaybg", "swaync":"swaync", "starship.toml":"starship"}
+DIRMODE = getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+SAFE_PART = re.compile(r"^[^/\x00-\x1f\x7f]{1,180}$")
+SAFE_CUSTOM = re.compile(r"^[a-zA-Z][a-zA-Z0-9_.-]{0,59}$")
+PRIVATE = re.compile(r"(^\.|fish_variables$|(?:^|[_.-])(?:history|histfile|credential[s]?|secret[s]?|token[s]?|password[s]?|passwd|cookie[s]?|cache|private[-_]?key|keyring|id_rsa|id_ed25519)(?:[_.-]|$)|\.(?:pem|key|p12|pfx|kdbx|sqlite3?|db|log|bak|swp|sock)$)", re.I)
+BLOCKED_TOP = re.compile(r"(?:ssh|gnupg|keyring|pass(word)?|chrom|firefox|browser|discord|codex|vault|auth|token|secrets|systemd|autostart|git)", re.I)
+MAX_BYTES = 256 * 1024 * 1024
+MAX_FILES = 8000
+MAX_DEPTH = 24
+
+class ProfileError(Exception):
+    pass
+
+def lexists(path):
+    return os.path.lexists(path)
+
+def syncdir(p):
+    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def sync_tree(p):
+    if p.is_symlink():
+        return
+    if p.is_dir():
+        for child in p.iterdir():
+            sync_tree(child)
+        syncdir(p)
+    else:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ProfileError("待应用的配置不是普通文件")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+def atomic_json(p, value):
+    temp = p.parent / (".state-" + uuid.uuid4().hex)
+    try:
+        with temp.open("x", encoding="utf-8") as out:
+            json.dump(value, out, ensure_ascii=False, indent=2)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, p)
+        syncdir(p.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+def read_json(p, fallback=None):
+    if not p.exists():
+        return fallback
+    return json.loads(p.read_text(encoding="utf-8"))
+
+def valid_component(name):
+    return name in LABELS or (bool(SAFE_CUSTOM.fullmatch(name)) and not PRIVATE.search(name) and not BLOCKED_TOP.search(name))
+
+def bounded_copy(fd, dest, quota, depth=0, exclude_private=True, excluded=None):
+    if depth >= MAX_DEPTH:
+        raise ProfileError("目录嵌套过深")
+    info = os.fstat(fd)
+    if stat.S_ISDIR(info.st_mode):
+        dest.mkdir(mode=0o700)
+        for entry in sorted(os.listdir(fd)):
+            if not SAFE_PART.fullmatch(entry):
+                raise ProfileError("遇到非法文件名")
+            if exclude_private and PRIVATE.search(entry):
+                if excluded is not None:
+                    excluded.append(str(dest.name + "/" + entry))
+                continue
+            copy_named(fd, entry, dest / entry, quota, depth + 1, exclude_private, excluded)
+        syncdir(dest)
+    elif stat.S_ISREG(info.st_mode):
+        if exclude_private and info.st_nlink != 1:
+            raise ProfileError("不接受可能引用导入范围外的硬链接文件")
+        quota[0] += 1
+        if quota[0] > MAX_FILES:
+            raise ProfileError("文件数超过上限")
+        if info.st_size > MAX_BYTES - quota[1]:
+            raise ProfileError("文件总大小超过 256 MiB")
+        dest.touch(mode=0o700 if info.st_mode & stat.S_IXUSR else 0o600, exist_ok=False)
+        with dest.open("wb") as out:
+            while data := os.read(fd, 1024*128):
+                quota[1] += len(data)
+                if quota[1] > MAX_BYTES:
+                    raise ProfileError("文件总大小超过 256 MiB")
+                out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+    else:
+        raise ProfileError("不可导入套接字、设备、管道或其他特殊文件")
+
+def copy_named(parent, name, dest, quota, depth=0, exclude_private=True, excluded=None):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ProfileError(f"不跟随符号链接：{name}，请在导入目录中放真实文件") from exc
+        raise
+    try:
+        bounded_copy(fd, dest, quota, depth, exclude_private, excluded)
+    finally:
+        os.close(fd)
+
+def fs_signature(p):
+    """Hash normally selected config roots; used to avoid undo over user edits."""
+    h = hashlib.sha256()
+    seen = [0, 0]
+    def walk(p, relative, depth):
+        if depth > MAX_DEPTH + 2:
+            raise ProfileError("无法核对过深的配置目录")
+        s = p.lstat()
+        h.update(os.fsencode(relative) + b"\0")
+        h.update(str(s.st_mode).encode() + b"\0")
+        if stat.S_ISLNK(s.st_mode):
+            h.update(os.fsencode(os.readlink(p)) + b"\0")
+        elif stat.S_ISDIR(s.st_mode):
+            for child in sorted(p.iterdir()):
+                walk(child, relative + "/" + child.name, depth + 1)
+        elif stat.S_ISREG(s.st_mode):
+            seen[0] += 1
+            if seen[0] > MAX_FILES * 2 or s.st_size > 2*MAX_BYTES - seen[1]:
+                raise ProfileError("待核对配置过大")
+            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ProfileError("配置文件类型在操作中发生变化")
+                while data := stream.read(128*1024):
+                    seen[1] += len(data)
+                    if seen[1] > 2*MAX_BYTES:
+                        raise ProfileError("待核对配置过大")
+                    h.update(data)
+        else:
+            raise ProfileError(f"不能切换包含特殊文件的目的目录：{relative}")
+    if not lexists(p):
+        return None
+    walk(p, ".", 0)
+    return h.hexdigest()
+
+class Store:
+    def __init__(self, config=None, data=None, validator=None):
+        home = Path.home()
+        self.config = Path(config or os.environ.get("XDG_CONFIG_HOME") or home/".config").resolve()
+        self.data = Path(data or os.environ.get("XDG_DATA_HOME") or home/".local/share").resolve() / "niri-profile-switcher"
+        self.data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Backups stay on the destination filesystem and are never imported.
+        self.work = self.config / ".niri-profile-switcher"
+        self.profiles = self.data / "profiles"
+        self.profiles.mkdir(mode=0o700, exist_ok=True)
+        self.work.mkdir(mode=0o700, exist_ok=True)
+        for p in (self.data, self.profiles, self.work):
+            s = p.lstat()
+            if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
+                raise ProfileError(f"配置库目录应属于当前用户、为普通目录且权限为 0700：{p}")
+        self.journal = self.work / "journal.json"
+        self.state = self.work / "active.json"
+        self.validator = validator or shutil.which("niri")
+
+    @contextlib.contextmanager
+    def lock(self):
+        fd = os.open(self.work/"lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise ProfileError("另一窗口正在切换配置") from exc
+        try:
+            yield
+        finally:
+            os.close(fd)
+
+    def active(self):
+        return read_json(self.state, {"profile":None, "managed":[], "undo":None})
+
+    def validate(self, root):
+        if not self.validator:
+            raise ProfileError("请先安装 Niri；不能跳过真实语法校验")
+        kdl = root/"niri"/"config.kdl"
+        if not kdl.is_file() or kdl.is_symlink():
+            raise ProfileError("导入目录须包含 niri/config.kdl")
+        # Scan include nodes before handing files to Niri. Require portable, audited syntax.
+        for file in (root/"niri").rglob("*.kdl"):
+            content = file.read_text(encoding="utf-8")
+            for line in content.splitlines():
+                if line.lstrip().startswith("//") or not re.search(r"(?<![a-zA-Z0-9_-])include(?![a-zA-Z0-9_-])", line):
+                    continue
+                path = re.fullmatch(r'\s*include\s+"([^"\\]+)"\s*;?\s*(?://.*)?', line)
+                if not path:
+                    raise ProfileError(f"请把 include 写成独立的一行相对路径：{file.name}")
+                target = Path(path.group(1))
+                candidate = file.parent / target
+                if target.is_absolute() or ".." in target.parts or not candidate.resolve().is_relative_to(root/"niri"):
+                    raise ProfileError(f"仅支持 Niri 配置目录内的相对 include：{target}")
+                if candidate.suffix.lower() != ".kdl" or not candidate.is_file() or candidate.is_symlink():
+                    raise ProfileError(f"include 必须指向已导入的普通 .kdl 文件：{target}")
+        proc = subprocess.run([self.validator, "validate", "--config", str(kdl)],
+                              capture_output=True, text=True, timeout=12)
+        if proc.returncode:
+            raise ProfileError("Niri 语法校验失败：\\n" + proc.stderr[-1600:])
+
+    def get(self, pid):
+        if not isinstance(pid, str) or not re.fullmatch(r"[a-f0-9]{32}", pid):
+            raise ProfileError("无效的配置 ID")
+        root = self.profiles / pid
+        m = read_json(root / "profile.json")
+        if not m:
+            raise ProfileError("找不到这套配置")
+        if m["id"] != pid or not all(valid_component(x) for x in m["components"]):
+            raise ProfileError("配置清单内容不合法")
+        return root, m
+
+    def list(self):
+        result = []
+        for root in self.profiles.iterdir():
+            if re.fullmatch(r"[a-f0-9]{32}", root.name):
+                result.append(self.get(root.name)[1])
+        return sorted(result, key=lambda m: (m["name"].casefold(), m["id"]))
+
+    def available(self, origin):
+        origin = Path(origin).resolve(strict=True)
+        roots = []
+        for p in origin.iterdir():
+            if valid_component(p.name):
+                if p.is_symlink():
+                    continue
+                if p.is_file() or p.is_dir():
+                    roots.append(p.name)
+        return sorted(roots, key=lambda x:(x != "niri", x not in LABELS, x))
+
+    def add(self, name, origin, components):
+        name = name.strip()
+        if not name or len(name) > 64 or any(ord(c) < 32 for c in name):
+            raise ProfileError("请填写 1–64 字的配置名称")
+        names = sorted(set(components))
+        if "niri" not in names or not all(valid_component(n) for n in names):
+            raise ProfileError("必须选中 niri；组件名须是安全的单级配置目录或文件")
+        origin = Path(origin).resolve(strict=True)
+        excluded = []
+        with self.lock():
+            pid = uuid.uuid4().hex
+            temp = self.profiles/(".import-" + pid)
+            dest = temp/"files"
+            dest.mkdir(mode=0o700, parents=True)
+            temp.chmod(0o700)
+            try:
+                fd = os.open(origin, os.O_RDONLY | DIRMODE)
+                quota = [0, 0]
+                try:
+                    for n in names:
+                        copy_named(fd, n, dest/n, quota, excluded=excluded)
+                finally:
+                    os.close(fd)
+                self.validate(dest)
+                m = {"id":pid, "name":name, "components":names, "bytes":quota[1],
+                     "files":quota[0], "excluded_count":len(excluded),
+                     "commands":self.startup(dest)}
+                atomic_json(temp/"profile.json", m)
+                os.replace(temp, self.profiles/pid)
+                syncdir(self.profiles)
+                return m
+            finally:
+                if temp.exists():
+                    shutil.rmtree(temp)
+
+    def startup(self, files):
+        # Inventory only, not a parser/sandbox. Trust is always required on apply.
+        found = []
+        niri = files/"niri"
+        for f in sorted(niri.rglob("*.kdl")):
+            for line in f.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if re.search(r"\b(?:spawn|spawn-sh|spawn-at-startup|spawn-sh-at-startup)\b", line):
+                    found.append((str(f.relative_to(niri)), line[:180]))
+                if len(found) >= 18:
+                    return found
+        return found
+
+    def plan(self, pid):
+        root, entry = self.get(pid)
+        self.validate(root/"files")
+        current = self.active()
+        old, new = set(current["managed"]), set(entry["components"])
+        names = sorted(old | new, key=lambda x:(x=="niri", x))
+        rows = []
+        for name in names:
+            p = self.config/name
+            verb = ("替换（先备份）" if lexists(p) else "新增") if name in new else "移出（保留备份）"
+            rows.append((name, verb))
+        return entry, rows
+
+    def _txpath(self, tag):
+        if not re.fullmatch(r"[a-f0-9]{32}", tag):
+            raise ProfileError("无效的事务 ID")
+        return self.work/tag
+
+    def recover(self):
+        if not self.journal.exists():
+            return False
+        j = read_json(self.journal)
+        if self.active().get("operation") == j["operation"]:
+            self.journal.unlink()
+            syncdir(self.work)
+            return True
+        tx = self._txpath(j["operation"])
+        for row in reversed(j["rows"]):
+            name = row["name"]
+            if not valid_component(name):
+                raise ProfileError("恢复记录包含非法组件")
+            path = self.config/name
+            saved = tx/"before"/name
+            if lexists(saved):
+                if lexists(path):
+                    os.rename(path, tx/"discard"/name)
+                os.rename(saved, path)
+            elif not row["existed"] and row.get("put") and not lexists(tx/"new"/name) and lexists(path):
+                os.rename(path, tx/"discard"/name)
+        syncdir(self.config)
+        self.journal.unlink()
+        syncdir(self.work)
+        return True
+
+    def _swap(self, desired, state, previous, record_undo):
+        op = uuid.uuid4().hex
+        tx = self._txpath(op)
+        tx.mkdir(mode=0o700)
+        for child in ("before","new","discard"):
+            (tx/child).mkdir(mode=0o700)
+        names = sorted(desired, key=lambda x:(x=="niri", x))
+        rows = []
+        hashes = {}
+        try:
+            for name in names:
+                source = desired[name]
+                if source is not None:
+                    # Only immutable snapshots and private backups enter this branch.
+                    if source.is_symlink():
+                        (tx/"new"/name).symlink_to(os.readlink(source))
+                    elif source.is_dir():
+                        shutil.copytree(source, tx/"new"/name, symlinks=True)
+                    else:
+                        shutil.copy2(source, tx/"new"/name, follow_symlinks=False)
+                hashes[name] = fs_signature(tx/"new"/name)
+                if source is not None:
+                    sync_tree(tx/"new"/name)
+                rows.append({"name":name, "existed":lexists(self.config/name), "put":source is not None})
+            if record_undo:
+                atomic_json(tx/"undo.json", {"previous":previous, "rows":rows,"installed":hashes})
+            syncdir(tx/"new")
+            syncdir(tx)
+            syncdir(self.work)
+            pending = {"operation":op,"rows":rows}
+            atomic_json(self.journal,pending)
+            for row in rows:
+                n = row["name"]
+                dst = self.config/n
+                if row["existed"]:
+                    os.rename(dst, tx/"before"/n)
+                if lexists(tx/"new"/n):
+                    os.rename(tx/"new"/n,dst)
+                syncdir(tx/"before")
+                syncdir(tx/"new")
+                syncdir(self.config)
+            atomic_json(self.state, dict(state, operation=op, undo=op if record_undo else state.get("undo")))
+            self.journal.unlink()
+            syncdir(self.work)
+        except BaseException:
+            if self.journal.exists():
+                self.recover()
+            raise
+
+    def apply(self, pid, trusted=False):
+        if trusted is not True:
+            raise ProfileError("请先明确确认信任这套可执行桌面配置")
+        with self.lock():
+            self.recover()
+            entry, rows = self.plan(pid)
+            root, _ = self.get(pid)
+            wanted = {n:root/"files"/n if n in entry["components"] else None for n,_ in rows}
+            old = self.active()
+            self._swap(wanted, {"profile":pid,"managed":entry["components"]}, old, True)
+        return entry
+
+    def undo(self):
+        with self.lock():
+            return self.undo_locked()
+
+    def undo_locked(self):
+        self.recover()
+        current = self.active()
+        tag = current.get("undo")
+        if not tag:
+            raise ProfileError("没有可撤回的切换")
+        tx = self._txpath(tag)
+        saved = read_json(tx/"undo.json")
+        desired = {}
+        for row in saved["rows"]:
+            name = row["name"]
+            if fs_signature(self.config/name) != saved["installed"][name]:
+                raise ProfileError(f"{name} 在切换后已有更改，撤回已停止。原备份仍保留。")
+            desired[name] = tx/"before"/name if row["existed"] else None
+        self._swap(desired, saved["previous"], current, False)
+        return self.active()
+
+def gui(store):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib
+
+    class Window(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            Gtk.ApplicationWindow.__init__(self, application=app, title="Niri 桌面配置切换器")
+            self.set_default_size(780, 520)
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
+            self.add(outer)
+            intro = Gtk.Label(label="整套桌面配置", xalign=0)
+            intro.get_style_context().add_class("title")
+            outer.pack_start(intro,False,False,0)
+            self.banner = Gtk.Label(xalign=0, wrap=True)
+            outer.pack_start(self.banner,False,False,0)
+            bar = Gtk.Box(spacing=8)
+            outer.pack_start(bar,False,False,0)
+            for label, action in [("导入本地目录",self.choose), ("保存当前配置",self.current),
+                                  ("立即切换",self.immediate), ("预览／重登切换",self.activate), ("撤回切换",self.revert)]:
+                btn=Gtk.Button(label=label)
+                btn.connect("clicked",action)
+                bar.pack_start(btn,False,False,0)
+                if action == self.activate:
+                    self.apply_button = btn
+                if action == self.immediate:
+                    self.live_button = btn
+            scroll = Gtk.ScrolledWindow(vexpand=True)
+            outer.pack_start(scroll, True,True,0)
+            self.listbox = Gtk.ListBox()
+            self.listbox.connect("row-selected",self.selected)
+            scroll.add(self.listbox)
+            note = Gtk.Label(label="组件为真实配置文件；切换会备份原配置。已验证的配置可立即切换；其他配置应用后要重新登录。",xalign=0,wrap=True)
+            outer.pack_start(note,False,False,0)
+            self.busy=False
+            self.reload()
+        def info(self, title, desc, error=False):
+            d=Gtk.MessageDialog(transient_for=self,modal=True,message_type=Gtk.MessageType.ERROR if error else Gtk.MessageType.INFO,
+                                buttons=Gtk.ButtonsType.CLOSE,text=title)
+            d.format_secondary_text(str(desc)); d.run(); d.destroy()
+        def reload(self):
+            for row in self.listbox.get_children():
+                self.listbox.remove(row)
+            current = store.active().get("profile")
+            selected=None
+            for m in store.list():
+                row=Gtk.ListBoxRow()
+                row.pid=m["id"]
+                box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=5,margin=9)
+                box.pack_start(Gtk.Label(label=m["name"]+("  ·  当前配置" if row.pid==current else ""), xalign=0),False,False,0)
+                box.pack_start(Gtk.Label(label=" · ".join(m["components"]),xalign=0,wrap=True),False,False,0)
+                row.add(box); self.listbox.add(row)
+                if row.pid==current: selected=row
+            self.listbox.show_all()
+            self.listbox.select_row(selected or self.listbox.get_row_at_index(0))
+            self.selected(self.listbox,self.listbox.get_selected_row())
+            self.banner.set_text("先导入含 niri/config.kdl 的目录，或保存当前桌面；可选择所有相关组件。" if not store.list() else "选择一套配置，查看会更改的文件和依赖。")
+        def choose(self,_):
+            d=Gtk.FileChooserDialog(title="选择整个配置目录（含 niri、Bar、Dock 等组件）", parent=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+            d.add_buttons("取消",Gtk.ResponseType.CANCEL,"选择",Gtk.ResponseType.OK)
+            path=d.get_filename() if d.run()==Gtk.ResponseType.OK else None
+            d.destroy()
+            if path: self.import_scope(Path(path))
+        def current(self,_):
+            self.import_scope(store.config)
+        def import_scope(self, path):
+            try: available=store.available(path)
+            except Exception as e: self.info("无法打开目录",e,True); return
+            d=Gtk.Dialog(title="选择整套桌面的组成",transient_for=self,modal=True)
+            d.set_default_size(510,500)
+            d.add_buttons("取消",Gtk.ResponseType.CANCEL,"保存到配置库",Gtk.ResponseType.OK)
+            box=d.get_content_area()
+            entry=Gtk.Entry(placeholder_text="给这套桌面命名")
+            box.pack_start(entry,False,False,8)
+            box.pack_start(Gtk.Label(label="选择配置和素材，不要选含密码或个人数据的目录。导入不会执行脚本。",wrap=True,xalign=0),False,False,5)
+            scroll=Gtk.ScrolledWindow(vexpand=True)
+            box.pack_start(scroll,True,True,0)
+            checks=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=4)
+            scroll.add(checks)
+            widgets=[]
+            for part in available:
+                cb=Gtk.CheckButton(label=f"{part}   {LABELS.get(part,'自定义组件')}", active=part in LABELS)
+                if part=="niri": cb.set_sensitive(False)
+                checks.pack_start(cb,False,False,0); widgets.append((part,cb))
+            d.show_all()
+            result=d.run()
+            name=entry.get_text()
+            names=[part for part,w in widgets if w.get_active()]
+            d.destroy()
+            if result==Gtk.ResponseType.OK:
+                try:
+                    m=store.add(name,path,names); self.reload()
+                    row=next(i for i in self.listbox.get_children() if i.pid==m["id"])
+                    self.listbox.select_row(row)
+                    self.banner.set_text(f"已保存 {m['name']}：{len(m['components'])} 个组件；略过 {m['excluded_count']} 个可能敏感的条目。")
+                except Exception as e: self.info("没有导入配置",e,True)
+        def selected(self,_,row):
+            self.apply_button.set_sensitive(row is not None and not getattr(self,"busy",False))
+            kind=None
+            if row is not None and not getattr(self,"busy",False):
+                try: kind=live.recipe_for(store.get(row.pid)[0]/"files")
+                except Exception: pass
+            self.live_button.set_sensitive(kind is not None)
+
+        def immediate(self,_):
+            row=self.listbox.get_selected_row()
+            if self.busy or row is None: return
+            pid=row.pid
+            try:
+                kind=live.recipe_for(store.get(pid)[0]/"files")
+                if not kind:
+                    raise live.LiveError("这套配置尚未适配实时切换。")
+                missing=live.dependency_plan(kind)
+                if missing:
+                    if not live.arch_local():
+                        raise live.LiveError("当前系统不支持自动安装，请安装这些官方依赖后重试："
+                                             +"、".join(x[1] for x in missing))
+                    d=Gtk.MessageDialog(transient_for=self,modal=True,buttons=Gtk.ButtonsType.NONE,
+                                        text="先安装缺少的官方依赖？")
+                    d.format_secondary_text("只使用 Arch 官方仓库。系统终端会另外询问权限和确认；取消不会切换。\n"
+                                           +"\n".join(n+"  ·  "+p for n,p in missing))
+                    d.add_buttons("取消",Gtk.ResponseType.CANCEL,"安装所列依赖",Gtk.ResponseType.OK)
+                    result=d.run(); d.destroy()
+                    if result!=Gtk.ResponseType.OK:
+                        self.banner.set_text("未安装依赖，原桌面保持不变。")
+                        return
+            except Exception as e:
+                self.info("没有切换",e,True); return
+            self.busy=True
+            self.selected(self.listbox,row)
+            self.banner.set_text("正在核对依赖并切换桌面组件…")
+            def work():
+                try:
+                    if missing: live.install_official([p for _,p in missing],confirmed=True)
+                    live.Session(store).switch(pid)
+                    GLib.idle_add(done,None)
+                except Exception as e:
+                    GLib.idle_add(done,str(e))
+            def done(error):
+                self.busy=False
+                self.reload()
+                if error:
+                    self.info("没有完成切换",error,True)
+                else:
+                    self.banner.set_text("已立即切换；无需退出应用或重新登录。")
+                return False
+            threading.Thread(target=work,daemon=False).start()
+
+        def activate(self,_):
+            row=self.listbox.get_selected_row()
+            if not row: return
+            try: m,plan=store.plan(row.pid)
+            except Exception as e: self.info("不能预览",e,True); return
+            report=[f"{action}：{n}   {LABELS.get(n,'自定义组件')}" for n,action in plan]
+            kind=live.recipe_for(store.get(row.pid)[0]/"files")
+            if kind:
+                report+=["","此套配置已通过即时切换适配。左侧「立即切换」会先检查官方依赖。"]
+                missing=[f"{name} ({pkg})" for name,pkg in live.dependency_plan(kind)]
+            else:
+                report+=["","此套配置没有经过即时切换适配，应用后须重新登录。"]
+                dep=[("noctalia" if n=="noctalia" and shutil.which("noctalia") else EXECUTABLES.get(n,n))
+                     for n in m["components"] if (n in LABELS and n not in ("wallpapers","environment.d"))]
+                missing=[n for n in dep if not shutil.which(n)]
+            if missing: report+=["","可能缺少运行程序："+ "、".join(missing)]
+            report+=["","从 Niri 主配置找到的执行语句（不是完整安全审计）："]
+            report += [f"{f}: {line}" for f,line in m["commands"]] or ["没有匹配，请仍检查 Bar、自定义 Shell 等组件的脚本。"]
+            d=Gtk.Dialog(title="预览："+m["name"],transient_for=self,modal=True)
+            d.set_default_size(640,490)
+            d.add_buttons("取消",Gtk.ResponseType.CANCEL,"应用并保留备份（需重登）",Gtk.ResponseType.OK)
+            apply=d.get_widget_for_response(Gtk.ResponseType.OK)
+            apply.set_sensitive(False)
+            area=d.get_content_area()
+            scroll=Gtk.ScrolledWindow(vexpand=True)
+            view=Gtk.TextView(editable=False,monospace=True,wrap_mode=Gtk.WrapMode.WORD_CHAR)
+            view.get_buffer().set_text("\n".join(report))
+            scroll.add(view); area.pack_start(scroll,True,True,3)
+            cb=Gtk.CheckButton(label="我信任这些配置中的脚本；Niri 和组件可能在重载或重登时执行它们。")
+            cb.connect("toggled",lambda w: apply.set_sensitive(w.get_active()))
+            area.pack_start(cb,False,False,9)
+            d.show_all()
+            result=d.run(); trusted=cb.get_active(); d.destroy()
+            if result==Gtk.ResponseType.OK:
+                try:
+                    store.apply(row.pid,trusted); self.reload()
+                    self.info("配置已切换","请保存打开的工作，注销后重新登录 Niri，让面板、Dock 和其他桌面组件按这套配置启动。")
+                except Exception as e: self.info("切换失败",e,True)
+        def revert(self,_):
+            d=Gtk.MessageDialog(transient_for=self,modal=True,buttons=Gtk.ButtonsType.OK_CANCEL,text="撤回并恢复切换前的桌面文件？")
+            result=d.run(); d.destroy()
+            if result==Gtk.ResponseType.OK:
+                try:
+                    store.undo(); self.reload(); self.info("已恢复配置","注销并重新登录 Niri 以重新载入桌面组件。")
+                except Exception as e: self.info("没有撤回",e,True)
+
+    class Application(Gtk.Application):
+        def __init__(self):
+            Gtk.Application.__init__(self, application_id=APP)
+        def do_activate(self):
+            win=self.get_active_window() or Window(self)
+            win.show_all(); win.present()
+    with store.lock():
+        store.recover()
+    return Application().run([sys.argv[0]])
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    sub=parser.add_subparsers(dest="action")
+    p=sub.add_parser("import"); p.add_argument("name"); p.add_argument("directory",type=Path); p.add_argument("components",nargs="+")
+    p=sub.add_parser("preview"); p.add_argument("id")
+    p=sub.add_parser("switch-live"); p.add_argument("id")
+    p=sub.add_parser("check-live"); p.add_argument("id")
+    p=sub.add_parser("apply"); p.add_argument("id"); p.add_argument("--trust-config",action="store_true")
+    for n in ("list","undo","status","recover"):
+        sub.add_parser(n)
+    a=parser.parse_args(argv)
+    try:
+        store=Store()
+        if not a.action: return gui(store)
+        if a.action=="import": result=store.add(a.name,a.directory,a.components)
+        elif a.action=="preview": result=store.plan(a.id)
+        elif a.action=="apply": result=store.apply(a.id,a.trust_config)
+        elif a.action=="switch-live": result=live.Session(store).switch(a.id)
+        elif a.action=="check-live": result=live.Session(store,readonly=True).preflight(a.id)
+        elif a.action=="list": result=store.list()
+        elif a.action=="undo": result=store.undo()
+        elif a.action=="status": result=store.active()
+        else:
+            with store.lock(): result=store.recover()
+        print(json.dumps(result,ensure_ascii=False,indent=2))
+        return 0
+    except (OSError, ProfileError, live.LiveError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"niri-profile-switcher: {exc}",file=sys.stderr)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())
+

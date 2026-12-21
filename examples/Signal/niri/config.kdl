@@ -1,0 +1,11 @@
+// Signal: original sample for Niri Profile Switcher.
+include "layout.kdl"
+spawn-at-startup "waybar"
+spawn-at-startup "mako"
+spawn-at-startup "sh" "-c" "exec swaybg -i \"${XDG_CONFIG_HOME:-$HOME/.config}/wallpapers/scene.png\" -m fill"
+binds {
+    Mod+D { spawn "fuzzel"; }
+    Mod+Return { spawn "foot"; }
+    Mod+Q { close-window; }
+    Mod+Shift+E { quit; }
+}

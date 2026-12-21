@@ -1,0 +1,46 @@
+[
+  {
+    "name": "top",
+    "layer": "top",
+    "position": "top",
+    "height": 29,
+    "modules-left": [
+      "niri/workspaces"
+    ],
+    "modules-center": [
+      "niri/window"
+    ],
+    "modules-right": [
+      "clock",
+      "tray"
+    ],
+    "clock": {
+      "format": "{:%H:%M}"
+    }
+  },
+  {
+    "name": "dock",
+    "layer": "top",
+    "position": "bottom",
+    "height": 44,
+    "width": 360,
+    "margin-bottom": 8,
+    "modules-center": [
+      "custom/menu",
+      "custom/terminal",
+      "custom/files"
+    ],
+    "custom/menu": {
+      "format": "⌘  应用",
+      "on-click": "fuzzel"
+    },
+    "custom/terminal": {
+      "format": "⌨  终端",
+      "on-click": "foot"
+    },
+    "custom/files": {
+      "format": "▤  文件",
+      "on-click": "xdg-open ."
+    }
+  }
+]

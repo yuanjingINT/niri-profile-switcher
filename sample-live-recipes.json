@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "profiles": {
+    "91852729da6924d351d8de4f8ed612334fb39697cb4440ec8e378a132d8e8242": "portable",
+    "af047baf6c560d765786998eea8b0bd0c409260a3d09061a19b8c86f4bae879f": "portable"
+  },
+  "entry_points": {
+    "portable": [
+      "6cd48681d4ca8598f86def6a67670fe69bb9f30cfd34cc4d1173dbe3cf7912bf",
+      "45cd76c5c48a9cb5292fc41df9b6fcf9f1bc8d1a70e694bd1646ac849026b64c"
+    ]
+  }
+}

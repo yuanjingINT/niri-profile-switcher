@@ -1,0 +1,6 @@
+* { font-family: sans-serif; font-size: 13px; }
+window#waybar { background: rgb(48, 21, 33); color: #ffca87; }
+window#waybar.dock { border: 2px solid #ffca87; border-radius: 18px; }
+#workspaces button, #custom-menu, #custom-terminal, #custom-files { padding: 0 12px; color: #ffca87; }
+#workspaces button.active { background: rgba(255,255,255,0.15); }
+#clock, #tray { padding: 0 10px; }
